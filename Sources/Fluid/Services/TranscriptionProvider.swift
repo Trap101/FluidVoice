@@ -104,20 +104,92 @@ final nonisolated class ModelPreparationProgressRelay: @unchecked Sendable {
 
 // MARK: - Transcription Result
 
+struct TimedTranscriptSegment: Identifiable, Codable, Sendable, Equatable {
+    let id: UUID
+    var startTime: TimeInterval
+    var endTime: TimeInterval
+    var text: String
+    let confidence: Float
+
+    init(
+        id: UUID = UUID(),
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        text: String,
+        confidence: Float = 1.0
+    ) {
+        self.id = id
+        self.startTime = max(0, startTime)
+        self.endTime = max(self.startTime, endTime)
+        self.text = text
+        self.confidence = confidence
+    }
+
+    func offset(by offset: TimeInterval) -> TimedTranscriptSegment {
+        TimedTranscriptSegment(
+            id: self.id,
+            startTime: self.startTime + offset,
+            endTime: self.endTime + offset,
+            text: self.text,
+            confidence: self.confidence
+        )
+    }
+
+    static func groupedTokens(
+        _ tokens: [TimedTranscriptSegment],
+        maximumDuration: TimeInterval = 12
+    ) -> [TimedTranscriptSegment] {
+        var groups: [TimedTranscriptSegment] = []
+        var current: [TimedTranscriptSegment] = []
+
+        func flush() {
+            guard let first = current.first, let last = current.last else { return }
+            let text = current.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                current.removeAll()
+                return
+            }
+            groups.append(TimedTranscriptSegment(
+                startTime: first.startTime,
+                endTime: last.endTime,
+                text: text,
+                confidence: current.map(\.confidence).reduce(0, +) / Float(current.count)
+            ))
+            current.removeAll()
+        }
+
+        for token in tokens where !token.text.isEmpty {
+            current.append(token)
+            let duration = token.endTime - (current.first?.startTime ?? token.startTime)
+            let endsSentence = token.text.trimmingCharacters(in: .whitespacesAndNewlines).last.map {
+                ".?!".contains($0)
+            } ?? false
+            if duration >= maximumDuration || endsSentence {
+                flush()
+            }
+        }
+        flush()
+        return groups
+    }
+}
+
 /// Unified result type for ASR transcription across all providers
 /// Named ASRTranscriptionResult to avoid conflict with MeetingTranscriptionService.TranscriptionResult
 struct ASRTranscriptionResult {
     let text: String
     let confidence: Float
+    let segments: [TimedTranscriptSegment]
     let pronunciationEnrollment: PronunciationEnrollmentCapture?
 
     init(
         text: String,
         confidence: Float = 1.0,
+        segments: [TimedTranscriptSegment] = [],
         pronunciationEnrollment: PronunciationEnrollmentCapture? = nil
     ) {
         self.text = text
         self.confidence = confidence
+        self.segments = segments
         self.pronunciationEnrollment = pronunciationEnrollment
     }
 }

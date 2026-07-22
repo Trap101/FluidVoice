@@ -24,11 +24,24 @@ struct MeetingTranscriptionView: View {
     enum ExportFormat: String, CaseIterable {
         case text = "Text (.txt)"
         case json = "JSON (.json)"
+        case srt = "SubRip (.srt)"
+        case vtt = "WebVTT (.vtt)"
 
         var fileExtension: String {
             switch self {
             case .text: return "txt"
             case .json: return "json"
+            case .srt: return "srt"
+            case .vtt: return "vtt"
+            }
+        }
+
+        var contentType: UTType {
+            switch self {
+            case .text: return .plainText
+            case .json: return .json
+            case .srt: return UTType(filenameExtension: "srt") ?? .plainText
+            case .vtt: return UTType(filenameExtension: "vtt") ?? .plainText
             }
         }
     }
@@ -41,11 +54,11 @@ struct MeetingTranscriptionView: View {
                     .font(.system(size: 48))
                     .foregroundStyle(Color.fluidGreen.gradient)
 
-                Text("Meeting Transcription")
+                Text("Conversations")
                     .font(.title2)
                     .fontWeight(.semibold)
 
-                Text("Upload audio or video files to transcribe")
+                Text("Import audio or video to create a local transcript")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
@@ -110,7 +123,7 @@ struct MeetingTranscriptionView: View {
                 format: self.exportFormat,
                 service: self.transcriptionService
             ),
-            contentType: self.exportFormat == .text ? .plainText : .json,
+            contentType: self.exportFormat.contentType,
             defaultFilename: "\((self.exportResult?.fileName).map { "\($0)_transcript" } ?? "transcript").\(self.exportFormat.fileExtension)"
         ) { exportCompletion in
             switch exportCompletion {
@@ -291,42 +304,24 @@ struct MeetingTranscriptionView: View {
                 // Action buttons
                 HStack(spacing: 8) {
                     Button(action: {
-                        self.copyToClipboard(result.text)
+                        self.copyToClipboard(self.transcriptionService.result?.text ?? result.text)
                     }) {
                         Image(systemName: "doc.on.doc")
                     }
                     .help("Copy to clipboard")
 
-                    Button(action: {
-                        self.exportResult = result
-                        self.showingExportDialog = true
-                    }) {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .help("Export transcription")
+                    self.exportMenu(result: self.transcriptionService.result ?? result)
                 }
                 .buttonStyle(.borderless)
             }
 
             Divider()
 
-            // Transcription text
-            ScrollView {
-                Text(result.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            TimedTranscriptWorkspace(result: result) { updated in
+                self.transcriptionService.result = updated
+                self.fileHistoryStore.updateEntry(updated)
             }
-            .frame(maxHeight: 300)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(self.theme.palette.contentBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(self.theme.palette.cardBorder.opacity(0.45), lineWidth: 1)
-                    )
-            )
+            .id(result.id)
         }
         .padding()
         .background(
@@ -434,13 +429,7 @@ struct MeetingTranscriptionView: View {
                         Image(systemName: "doc.on.doc")
                     }
                     .help("Copy to clipboard")
-                    Button(action: {
-                        self.exportResult = result
-                        self.showingExportDialog = true
-                    }) {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .help("Export transcription")
+                    self.exportMenu(result: result)
                     Button(action: {
                         self.fileHistoryStore.deleteEntry(id: entry.id)
                     }) {
@@ -451,22 +440,10 @@ struct MeetingTranscriptionView: View {
                 .buttonStyle(.borderless)
             }
             Divider()
-            ScrollView {
-                Text(entry.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            TimedTranscriptWorkspace(result: result) { updated in
+                self.fileHistoryStore.updateEntry(updated)
             }
-            .frame(maxHeight: 300)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(self.theme.palette.contentBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(self.theme.palette.cardBorder.opacity(0.45), lineWidth: 1)
-                    )
-            )
+            .id(entry.id)
         }
         .padding()
         .background(
@@ -536,6 +513,23 @@ struct MeetingTranscriptionView: View {
     }
 
     // MARK: - Helper Functions
+
+    private func exportMenu(result: TranscriptionResult) -> some View {
+        Menu {
+            ForEach(ExportFormat.allCases, id: \.self) { format in
+                Button(format.rawValue) {
+                    self.exportFormat = format
+                    self.exportResult = result
+                    self.showingExportDialog = true
+                }
+                .disabled((format == .srt || format == .vtt) && result.segments.isEmpty)
+            }
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+        }
+        .menuStyle(.borderlessButton)
+        .help("Export transcription")
+    }
 
     private static let supportedFileExtensions = MeetingTranscriptionService.supportedFileExtensions
 
@@ -636,6 +630,10 @@ struct TranscriptionDocument: FileDocument {
             try self.service.exportToText(self.result, to: tempURL)
         case .json:
             try self.service.exportToJSON(self.result, to: tempURL)
+        case .srt:
+            try self.service.exportSubtitles(self.result, to: tempURL, webVTT: false)
+        case .vtt:
+            try self.service.exportSubtitles(self.result, to: tempURL, webVTT: true)
         }
 
         let data = try Data(contentsOf: tempURL)

@@ -17,7 +17,9 @@ struct FileTranscriptionEntry: Codable, Identifiable, Equatable {
     let duration: TimeInterval
     let processingTime: TimeInterval
     let confidence: Float
-    let text: String
+    var text: String
+    var segments: [TimedTranscriptSegment]
+    let mediaPath: String?
 
     init(
         id: UUID = UUID(),
@@ -26,7 +28,9 @@ struct FileTranscriptionEntry: Codable, Identifiable, Equatable {
         duration: TimeInterval,
         processingTime: TimeInterval,
         confidence: Float,
-        text: String
+        text: String,
+        segments: [TimedTranscriptSegment] = [],
+        mediaPath: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -35,6 +39,25 @@ struct FileTranscriptionEntry: Codable, Identifiable, Equatable {
         self.processingTime = processingTime
         self.confidence = confidence
         self.text = text
+        self.segments = segments
+        self.mediaPath = mediaPath
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, timestamp, fileName, duration, processingTime, confidence, text, segments, mediaPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.timestamp = try c.decode(Date.self, forKey: .timestamp)
+        self.fileName = try c.decode(String.self, forKey: .fileName)
+        self.duration = try c.decode(TimeInterval.self, forKey: .duration)
+        self.processingTime = try c.decode(TimeInterval.self, forKey: .processingTime)
+        self.confidence = try c.decode(Float.self, forKey: .confidence)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.segments = try c.decodeIfPresent([TimedTranscriptSegment].self, forKey: .segments) ?? []
+        self.mediaPath = try c.decodeIfPresent(String.self, forKey: .mediaPath)
     }
 
     init(from result: TranscriptionResult) {
@@ -45,6 +68,8 @@ struct FileTranscriptionEntry: Codable, Identifiable, Equatable {
         self.processingTime = result.processingTime
         self.confidence = result.confidence
         self.text = result.text
+        self.segments = result.segments
+        self.mediaPath = result.mediaPath
     }
 
     /// Preview text for list display (first 80 chars)
@@ -80,7 +105,9 @@ struct FileTranscriptionEntry: Codable, Identifiable, Equatable {
             duration: self.duration,
             processingTime: self.processingTime,
             fileName: self.fileName,
-            timestamp: self.timestamp
+            timestamp: self.timestamp,
+            segments: self.segments,
+            mediaPath: self.mediaPath
         )
     }
 }
@@ -132,7 +159,16 @@ final class FileTranscriptionHistoryStore: ObservableObject {
         )
     }
 
+    func updateEntry(_ result: TranscriptionResult) {
+        guard let index = self.entries.firstIndex(where: { $0.id == result.id }) else { return }
+        self.entries[index] = FileTranscriptionEntry(from: result)
+        self.saveEntries()
+    }
+
     func deleteEntry(id: UUID) {
+        if let entry = self.entries.first(where: { $0.id == id }) {
+            self.removeMedia(for: entry)
+        }
         self.entries.removeAll { $0.id == id }
         if self.selectedEntryID == id {
             self.selectedEntryID = self.entries.first?.id
@@ -141,10 +177,16 @@ final class FileTranscriptionHistoryStore: ObservableObject {
     }
 
     func clearAll() {
+        self.entries.forEach(self.removeMedia)
         self.entries.removeAll()
         self.selectedEntryID = nil
         self.saveEntries()
         DebugLogger.shared.info("Cleared all file transcription history", source: "FileTranscriptionHistoryStore")
+    }
+
+    private func removeMedia(for entry: FileTranscriptionEntry) {
+        guard let path = entry.mediaPath else { return }
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
     }
 
     // MARK: - Persistence

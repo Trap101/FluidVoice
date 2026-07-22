@@ -569,7 +569,7 @@ struct ContentView: View {
 
         if self.selectedSidebarItem == nil {
             let isOnboarded = self.asr.isAsrReady || self.asr.modelsExistOnDisk
-            self.selectedSidebarItem = isOnboarded ? .preferences : .welcome
+            self.selectedSidebarItem = isOnboarded ? .meetingTools : .welcome
         }
         self.handlePendingAppNavigation()
 
@@ -1176,7 +1176,7 @@ struct ContentView: View {
 
             Section {
                 self.sidebarNavigationLink(.commandMode, title: "Command Mode", systemImage: "terminal.fill")
-                self.sidebarNavigationLink(.meetingTools, title: "File Transcription", systemImage: "doc.text.fill")
+                self.sidebarNavigationLink(.meetingTools, title: "Conversations", systemImage: "doc.text.fill")
             } header: {
                 self.sidebarSectionHeader("Use")
             }

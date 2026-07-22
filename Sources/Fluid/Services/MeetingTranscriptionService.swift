@@ -13,6 +13,8 @@ struct TranscriptionResult: Identifiable, Sendable, Codable {
     let processingTime: TimeInterval
     let fileName: String
     let timestamp: Date
+    let segments: [TimedTranscriptSegment]
+    let mediaPath: String?
 
     init(
         id: UUID = UUID(),
@@ -21,7 +23,9 @@ struct TranscriptionResult: Identifiable, Sendable, Codable {
         duration: TimeInterval,
         processingTime: TimeInterval,
         fileName: String,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        segments: [TimedTranscriptSegment] = [],
+        mediaPath: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -30,31 +34,39 @@ struct TranscriptionResult: Identifiable, Sendable, Codable {
         self.processingTime = processingTime
         self.fileName = fileName
         self.timestamp = timestamp
+        self.segments = segments
+        self.mediaPath = mediaPath
     }
 
     enum CodingKeys: String, CodingKey {
-        case text, confidence, duration, processingTime, fileName, timestamp
+        case id, text, confidence, duration, processingTime, fileName, timestamp, segments, mediaPath
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = UUID()
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.text = try c.decode(String.self, forKey: .text)
         self.confidence = try c.decode(Float.self, forKey: .confidence)
         self.duration = try c.decode(TimeInterval.self, forKey: .duration)
         self.processingTime = try c.decode(TimeInterval.self, forKey: .processingTime)
         self.fileName = try c.decode(String.self, forKey: .fileName)
         self.timestamp = try c.decode(Date.self, forKey: .timestamp)
+        self.segments = try c.decodeIfPresent([TimedTranscriptSegment].self, forKey: .segments) ?? []
+        self.mediaPath = try c.decodeIfPresent(String.self, forKey: .mediaPath)
     }
 
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.text, forKey: .text)
-        try c.encode(self.confidence, forKey: .confidence)
-        try c.encode(self.duration, forKey: .duration)
-        try c.encode(self.processingTime, forKey: .processingTime)
-        try c.encode(self.fileName, forKey: .fileName)
-        try c.encode(self.timestamp, forKey: .timestamp)
+    func replacingSegments(_ segments: [TimedTranscriptSegment]) -> TranscriptionResult {
+        TranscriptionResult(
+            id: self.id,
+            text: segments.map(\.text).joined(separator: " "),
+            confidence: self.confidence,
+            duration: self.duration,
+            processingTime: self.processingTime,
+            fileName: self.fileName,
+            timestamp: self.timestamp,
+            segments: segments,
+            mediaPath: self.mediaPath
+        )
     }
 }
 
@@ -93,6 +105,21 @@ final class MeetingTranscriptionService: ObservableObject {
 
     /// Share the ASR service instance to avoid loading models twice
     private let asrService: ASRService
+
+    private static var conversationsDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FluidVoice/Conversations", isDirectory: true)
+    }
+
+    private static func preserveMedia(_ sourceURL: URL, id: UUID) throws -> URL {
+        let directory = self.conversationsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(sourceURL.lastPathComponent)
+        if !FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.copyItem(at: sourceURL, to: destination)
+        }
+        return destination
+    }
 
     init(asrService: ASRService) {
         self.asrService = asrService
@@ -218,12 +245,25 @@ final class MeetingTranscriptionService: ObservableObject {
 
                 let nativeResult = try await provider.transcribeFile(at: fileURL)
                 let processingTime = Date().timeIntervalSince(startTime)
+                let resultID = UUID()
+                let mediaURL = try Self.preserveMedia(fileURL, id: resultID)
+                let segments = nativeResult.segments.isEmpty && !nativeResult.text.isEmpty
+                    ? [TimedTranscriptSegment(
+                        startTime: 0,
+                        endTime: duration,
+                        text: nativeResult.text,
+                        confidence: nativeResult.confidence
+                    )]
+                    : nativeResult.segments
                 let result = TranscriptionResult(
+                    id: resultID,
                     text: nativeResult.text,
                     confidence: nativeResult.confidence,
                     duration: duration,
                     processingTime: processingTime,
-                    fileName: fileURL.lastPathComponent
+                    fileName: fileURL.lastPathComponent,
+                    segments: segments,
+                    mediaPath: mediaURL.path
                 )
 
                 self.currentStatus = "Complete!"
@@ -251,13 +291,13 @@ final class MeetingTranscriptionService: ObservableObject {
                 )
             }
 
-            // Transcribe using chunked processing for long files
-            // This reads audio in ~20 minute segments to avoid memory overflow on 3+ hour files
-            let chunkDurationSeconds: Double = 20 * 60 // 20 minutes per chunk (well under 24min model limit)
+            // Keep fallback chunks short enough to navigate when a provider has no native timestamps.
+            let chunkDurationSeconds: Double = 60
             let sampleRate: Double = 16_000 // Target sample rate for ASR
             let samplesPerChunk = Int(chunkDurationSeconds * sampleRate)
 
             var allTranscriptions: [String] = []
+            var allSegments: [TimedTranscriptSegment] = []
             var totalConfidence: Float = 0
             var chunkCount = 0
 
@@ -319,8 +359,21 @@ final class MeetingTranscriptionService: ObservableObject {
                 // Transcribe this chunk using the provider (works for both Parakeet and Whisper)
                 let chunkResult = try await provider.transcribe(samples)
 
-                if !chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    allTranscriptions.append(chunkResult.text)
+                let chunkText = chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !chunkText.isEmpty {
+                    let chunkStart = Double(currentFrame) / fileSampleRate
+                    let chunkEnd = chunkStart + Double(samples.count) / sampleRate
+                    allTranscriptions.append(chunkText)
+                    if chunkResult.segments.isEmpty {
+                        allSegments.append(TimedTranscriptSegment(
+                            startTime: chunkStart,
+                            endTime: min(duration > 0 ? duration : chunkEnd, chunkEnd),
+                            text: chunkText,
+                            confidence: chunkResult.confidence
+                        ))
+                    } else {
+                        allSegments.append(contentsOf: chunkResult.segments.map { $0.offset(by: chunkStart) })
+                    }
                     totalConfidence += chunkResult.confidence
                     chunkCount += 1
                 }
@@ -351,12 +404,17 @@ final class MeetingTranscriptionService: ObservableObject {
 
             let processingTime = Date().timeIntervalSince(startTime)
 
+            let resultID = UUID()
+            let mediaURL = try Self.preserveMedia(fileURL, id: resultID)
             let result = TranscriptionResult(
+                id: resultID,
                 text: transcriptionResult.text,
                 confidence: transcriptionResult.confidence,
                 duration: duration,
                 processingTime: processingTime,
-                fileName: fileURL.lastPathComponent
+                fileName: fileURL.lastPathComponent,
+                segments: allSegments,
+                mediaPath: mediaURL.path
             )
 
             AnalyticsService.shared.capture(
@@ -424,6 +482,33 @@ final class MeetingTranscriptionService: ObservableObject {
 
         let jsonData = try encoder.encode(result)
         try jsonData.write(to: destinationURL)
+    }
+
+    nonisolated func exportSubtitles(
+        _ result: TranscriptionResult,
+        to destinationURL: URL,
+        webVTT: Bool
+    ) throws {
+        let content = result.segments.enumerated().map { index, segment in
+            let range = "\(Self.subtitleTime(segment.startTime, webVTT: webVTT)) --> \(Self.subtitleTime(segment.endTime, webVTT: webVTT))"
+            return webVTT
+                ? "\(range)\n\(segment.text)"
+                : "\(index + 1)\n\(range)\n\(segment.text)"
+        }.joined(separator: "\n\n")
+        try ((webVTT ? "WEBVTT\n\n" : "") + content + "\n")
+            .write(to: destinationURL, atomically: true, encoding: .utf8)
+    }
+
+    private nonisolated static func subtitleTime(_ seconds: TimeInterval, webVTT: Bool) -> String {
+        let milliseconds = max(0, Int((seconds * 1_000).rounded()))
+        return String(
+            format: "%02d:%02d:%02d%@%03d",
+            milliseconds / 3_600_000,
+            milliseconds / 60_000 % 60,
+            milliseconds / 1_000 % 60,
+            webVTT ? "." : ",",
+            milliseconds % 1_000
+        )
     }
 
     /// Reset the service state

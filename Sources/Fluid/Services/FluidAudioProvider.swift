@@ -212,7 +212,23 @@ final class FluidAudioProvider: TranscriptionProvider {
             """,
             source: "ASRBenchmark"
         )
-        return ASRTranscriptionResult(text: result.text, confidence: result.confidence)
+        return Self.transcriptionResult(from: result)
+    }
+
+    private static func transcriptionResult(from result: ASRResult) -> ASRTranscriptionResult {
+        let tokens = (result.tokenTimings ?? []).map {
+            TimedTranscriptSegment(
+                startTime: $0.startTime,
+                endTime: $0.endTime,
+                text: $0.token,
+                confidence: $0.confidence
+            )
+        }
+        return ASRTranscriptionResult(
+            text: result.text,
+            confidence: result.confidence,
+            segments: TimedTranscriptSegment.groupedTokens(tokens)
+        )
     }
 
     func transcribeDictionaryTraining(_ samples: [Float]) async throws -> ASRTranscriptionResult {
@@ -301,7 +317,7 @@ final class FluidAudioProvider: TranscriptionProvider {
             let features = await manager.consumePronunciationEncoderFeatures()
             await manager.setPronunciationCustomizationEnabled(false)
             guard let features, !profiles.isEmpty else {
-                return ASRTranscriptionResult(text: result.text, confidence: result.confidence)
+                return Self.transcriptionResult(from: result)
             }
             let startedAt = Date().timeIntervalSince1970
             let corrected = self.applyPronunciationMatches(result: result, features: features, profiles: profiles)
@@ -310,7 +326,21 @@ final class FluidAudioProvider: TranscriptionProvider {
                 "PRONUNCIATION_MATCH profiles=\(profiles.count) elapsedMs=\(elapsedMs) changed=\(corrected != result.text)",
                 source: "PronunciationMatching"
             )
-            return ASRTranscriptionResult(text: corrected, confidence: result.confidence)
+            let timed = Self.transcriptionResult(from: result)
+            guard corrected != result.text,
+                  let first = timed.segments.first,
+                  let last = timed.segments.last
+            else { return timed }
+            return ASRTranscriptionResult(
+                text: corrected,
+                confidence: result.confidence,
+                segments: [TimedTranscriptSegment(
+                    startTime: first.startTime,
+                    endTime: last.endTime,
+                    text: corrected,
+                    confidence: result.confidence
+                )]
+            )
         } catch {
             _ = await manager.consumePronunciationEncoderFeatures()
             await manager.setPronunciationCustomizationEnabled(false)
